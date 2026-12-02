@@ -7,6 +7,8 @@ import pymupdf
 from PIL import Image
 
 SRC, OUT = sys.argv[1], sys.argv[2]
+OCR = sys.argv[3] if len(sys.argv) > 3 else None   # katalog z wynikami OCR (JSON na stronę)
+OCR_ZOOM = 3.0
 IMG = os.path.join(OUT, "img")
 os.makedirs(IMG, exist_ok=True)
 
@@ -21,7 +23,15 @@ MANUAL = {"hgt02-2020-styczen": dict(zip(
     [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,25,27,28,29,30,31,32,33,34,35,37,38,39,40],
     "AADDDDBADDCCBDBCBAABABBDABDCADDDCBCBA"))}
 RE_MARK = re.compile(r"^\s*([A-D])\.\s*(.*)$", re.S)
+RE_SUSPECT = re.compile(r"\d ?[O0o]C\b|OOC|\d[+]\d|[|{}\[\]_~^<>]")   # stopnie Celsjusza i znaki specjalne źle czytane przez OCR
 RE_FOOT = re.compile(r"^\s*(Strona\s+\d+\s+z\s+\d+|Wi[eę]cej arkuszy.*|.*arkusze\.pl.*)\s*$")
+
+
+OCR_FIX = [("j asnoczerwone", "jasnoczerwone"), ("dotvczv", "dotyczy"), ("ragoât", "ragoût"), ("rozmrażama", "rozmrażania"),
+           ("sautć", "sauté"), ("suszenła", "suszenia"), ("zacłerame", "zacierane"), ("zmrozłć", "zmrozić"),
+           ("Smietan", "Śmietan"), ("Srodkiem", "Środkiem"), ("dłużei", "dłużej"),
+           ("Ž", "Ż"), ("ž", "ż"), ("maj onezu", "majonezu"), ("maj eranku", "majeranku"),
+           ("Rostbefi szponder", "Rostbef i szponder"), ("w „Iłsc", "w liść.")]
 
 
 def clean(s):
@@ -47,6 +57,109 @@ def read_key(path):
         cand.sort(key=lambda l: l[0])
         key[int(n[4])] = " ".join(c[4] for c in cand)
     return key
+
+
+def rows_from_pieces(lines):
+    """lines: [(Rect, text)] -> wiersze"""
+    lines.sort(key=lambda x: ((x[0].y0 + x[0].y1) / 2, x[0].x0))
+    rows = []
+    for r, t in lines:
+        cy = (r.y0 + r.y1) / 2
+        if rows and abs(rows[-1]["cy"] - cy) < 4:
+            row = rows[-1]
+            row["pieces"].append((r.x0, r.x1, t))
+            row["y0"] = min(row["y0"], r.y0); row["y1"] = max(row["y1"], r.y1)
+        else:
+            rows.append({"cy": cy, "y0": r.y0, "y1": r.y1, "pieces": [(r.x0, r.x1, t)]})
+    for row in rows:
+        row["pieces"].sort()
+        row["x0"] = row["pieces"][0][0]
+        row["x1"] = max(p[1] for p in row["pieces"])
+        row["text"] = " ".join(p[2] for p in row["pieces"])
+        gaps = [row["pieces"][i + 1][0] - row["pieces"][i][1] for i in range(len(row["pieces"]) - 1)]
+        row["maxgap"] = max(gaps) if gaps else 0
+    return rows
+
+
+def leftover_ink(png_path, boxes, page_h):
+    from PIL import ImageDraw
+    CELL = 12  # px przy powiększeniu 3x = 4 pt
+    im = Image.open(png_path).convert("L")
+    mask = im.point(lambda v: 255 if v < 238 else 0)
+    d = ImageDraw.Draw(mask)
+    for b in boxes:
+        d.rectangle([(b.x0 - 3) * OCR_ZOOM, (b.y0 - 4) * OCR_ZOOM, (b.x1 + 3) * OCR_ZOOM, (b.y1 + 4) * OCR_ZOOM], fill=0)
+    d.rectangle([0, (page_h - 62) * OCR_ZOOM, mask.width, mask.height], fill=0)   # stopka
+    small = mask.reduce(CELL)
+    W, H = small.size
+    px = small.load()
+    seen = set(); rects = []
+    for y in range(H):
+        for x in range(W):
+            if px[x, y] == 0 or (x, y) in seen:
+                continue
+            stack = [(x, y)]; seen.add((x, y))
+            x0 = x1 = x; y0 = y1 = y; n = 0
+            while stack:
+                cx, cy = stack.pop(); n += 1
+                x0 = min(x0, cx); x1 = max(x1, cx); y0 = min(y0, cy); y1 = max(y1, cy)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        nx, ny = cx + dx, cy + dy
+                        if 0 <= nx < W and 0 <= ny < H and px[nx, ny] and (nx, ny) not in seen:
+                            seen.add((nx, ny)); stack.append((nx, ny))
+            k = CELL / OCR_ZOOM
+            r = pymupdf.Rect(x0 * k, y0 * k, (x1 + 1) * k, (y1 + 1) * k)
+            if max(r.width, r.height) >= 16:      # drobinki (indeksy, ogonki, kropki) pomijamy
+                rects.append(r)
+    return rects
+
+
+def page_rows_ocr(page, ocr, png_path):
+    """Strona z tekstem zamienionym na krzywe: tekst i położenie z OCR, rysunki z grafiki wektorowej."""
+    lines, hdrs, boxes = [], [], []
+    for l in ocr["lines"]:
+        # podział linii OCR na kawałki przy dużych odstępach
+        groups, cur = [], []
+        for w in l["words"]:
+            x0, y0 = w["x"] / OCR_ZOOM, w["y"] / OCR_ZOOM
+            x1, y1 = x0 + w["w"] / OCR_ZOOM, y0 + w["h"] / OCR_ZOOM
+            if cur and x0 - cur[-1][2] > 30:
+                groups.append(cur); cur = []
+            cur.append((x0, y0, x1, y1, w["t"]))
+        if cur:
+            groups.append(cur)
+        for g in groups:
+            r = pymupdf.Rect(min(w[0] for w in g), min(w[1] for w in g), max(w[2] for w in g), max(w[3] for w in g))
+            t = " ".join(w[4] for w in g)
+            if re.match(r"^[a-d]\.( |$)", t):
+                t = t[0].upper() + t[1:]
+            boxes.append(r)
+            if RE_FOOT.match(t) and r.y0 > 700:
+                continue
+            if "arkusze.pl" in t:
+                continue
+            mh = RE_HDR.match(t)
+            if mh:
+                hdrs.append({"n": int(mh.group(1)), "x0": r.x0, "y0": r.y0, "y1": r.y1, "mm": bool(mh.group(2))})
+                continue
+            # wyrównanie wysokości (litery bez wydłużeń dają niższe ramki)
+            lines.append((r, t))
+    rows = rows_from_pieces(lines)
+    # Rysunki i tabele = wszystko, co zostaje na stronie po zamazaniu ramek rozpoznanego tekstu.
+    images = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
+    draws = leftover_ink(png_path, boxes, page.rect.height)
+    hdrs.sort(key=lambda h: h["y0"])
+    return rows, images, draws, hdrs
+
+
+def load_ocr(pdf_path, pn):
+    if not OCR:
+        return None
+    f = os.path.join(OCR, f"{os.path.basename(pdf_path)[:-4]}_p{pn:02d}.json")
+    if not os.path.exists(f):
+        return None
+    return json.load(open(f, encoding="utf-8"))
 
 
 def page_rows(page):
@@ -122,7 +235,7 @@ def row_rect(row):
     return pymupdf.Rect(row["x0"], row["y0"], row["x1"], row["y1"])
 
 
-def process_segment(page, hdr, rows, images, draws, qid):
+def process_segment(page, hdr, rows, images, draws, qid, force=None):
     """Zwraca dict pytania. rows/images/draws już ograniczone do segmentu."""
     hx = hdr["x0"]
     # podkreślenia tekstu nie są rysunkami
@@ -143,6 +256,8 @@ def process_segment(page, hdr, rows, images, draws, qid):
         txt = clean(" ".join(r["text"] for r in rows))
         return {"mode": "img", "img": name, "w": w, "h": h, "_txt": txt, "_why": reason}
 
+    if force:
+        return full_crop(force)
     marks = {}
     for i, row in enumerate(rows):
         m = RE_MARK.match(row["pieces"][0][2])
@@ -151,6 +266,19 @@ def process_segment(page, hdr, rows, images, draws, qid):
             if L in marks:
                 return full_crop("dup-marker")
             marks[L] = i
+    if len(marks) == 3 and set(marks) < set("ABCD"):
+        miss = (set("ABCD") - set(marks)).pop()
+        known = sorted((("ABCD".index(L), rows[i]) for L, i in marks.items()), key=lambda t: t[0])
+        step = (known[-1][1]["cy"] - known[0][1]["cy"]) / (known[-1][0] - known[0][0])
+        want = known[0][1]["cy"] + ("ABCD".index(miss) - known[0][0]) * step
+        mx = known[0][1]["x0"]
+        for i, row in enumerate(rows):
+            if abs(row["cy"] - want) < 5 and i not in marks.values() and row["x0"] > mx + 8 and step > 8:
+                row["pieces"].insert(0, (mx, mx + 10, miss + "."))
+                row["x0"] = mx
+                row["text"] = miss + ". " + row["text"]
+                marks[miss] = i
+                break
     if sorted(marks) != list("ABCD"):
         return full_crop("no-markers")
     idx = [marks[L] for L in "ABCD"]
@@ -217,6 +345,9 @@ def process_segment(page, hdr, rows, images, draws, qid):
         if ar.y1 > u.y0 + 1 and ar.y0 < u.y1 - 1 and ar.x1 > u.x0 + 1 and ar.x0 < u.x1 - 1:
             return full_crop("fig-over-answers")
     clip = pymupdf.Rect(max(u.x0 - 6, 0), max(u.y0 - 5, hdr["y1"]), u.x1 + 6, u.y1 + 5)
+    for r in textrows:
+        if r["cy"] < u.y0 and r["x1"] > clip.x0 and r["x0"] < clip.x1:
+            clip.y0 = max(clip.y0, min(r["y1"] + 1, u.y0))
     if clip.height < 8 or clip.width < 8:
         return full_crop("tiny-fig")
     q = clean(" ".join(r["text"] for r in textrows if r["cy"] <= u.y1 or u.y1 > ay0))
@@ -239,22 +370,30 @@ def process_pdf(path, base, key, official_sheet=True):
     out, problems = [], []
     for pn in range(len(doc)):
         page = doc[pn]
-        rows, images, draws, hdrs = page_rows(page)
+        ocr = load_ocr(path, pn) if len(page.get_text().strip()) < 200 else None
+        rows, images, draws, hdrs = page_rows_ocr(page, ocr, os.path.join(OCR, f"{os.path.basename(path)[:-4]}_p{pn:02d}.png")) if ocr else page_rows(page)
         for h, hdr in enumerate(hdrs):
             num = hdr["n"]
             if hdr["mm"]:
                 continue
             y_top = hdr["y1"] - 3
-            y_bot = hdrs[h + 1]["y0"] - 1 if h + 1 < len(hdrs) else page.rect.height - 45
+            y_bot = hdrs[h + 1]["y0"] - 1 if h + 1 < len(hdrs) else page.rect.height - (62 if ocr else 45)
             seg_rows = [r for r in rows if y_top <= r["cy"] < y_bot]
             seg_img = [r for r in images if y_top <= (r.y0 + r.y1) / 2 < y_bot]
             seg_drw = [r for r in draws if y_top - 2 <= r.y0 and r.y1 <= y_bot + 2 and r.height < 600]
             qid = f"{base}-{num:02d}"
             q = process_segment(page, hdr, seg_rows, seg_img, seg_drw, qid)
+            if ocr and q and q["mode"] != "img":
+                t = " ".join([q.get("q", ""), q.get("q2", "")] + q["a"])
+                if RE_SUSPECT.search(t):
+                    if q.get("img"):
+                        os.remove(os.path.join(IMG, q["img"]))
+                    q = process_segment(page, hdr, seg_rows, seg_img, seg_drw, qid, force="ocr-suspect")
             if q is None:
                 problems.append(f"{qid}: pusty segment")
                 continue
             q["id"] = qid
+            q["_ocr"] = bool(ocr)
             q["n"] = num
             k = key.get(num, "") if key else ""
             ks = re.findall(r"[A-D]", k)
@@ -306,6 +445,28 @@ def main():
         allq += qs; allp += pr
         modes = {m: sum(1 for q in qs if q["mode"] == m) for m in ("txt", "mix", "img")}
         print(f"{base}: {len(qs)} pytań {modes}")
+    def nkey(q):
+        return re.sub(r"\W+", "", (q.get("q", "") + q.get("q2", "")).lower()) + "|" + "|".join(sorted(re.sub(r"\W+", "", a.lower()) for a in q.get("a", [])))
+    for q in allq:
+        if q.get("_ocr") and q.get("a"):
+            fix = lambda t: re.sub(r"(?<=[a-ząćęłńóśźż,]) 1 (?=[a-ząćęłńóśźż])", " i ", t)
+            if any(" i " in a for a in q["a"]) and not any(re.search(r"\d", fix(a)) for a in q["a"]):
+                q["a"] = [fix(a) for a in q["a"]]
+        if q.get("_ocr"):
+            def fix2(t):
+                t = re.sub(r"\bI (?=[a-ząćęłńóśźż])(?!stopnia|gatunku|klasy|rzędu)", "1 ", t)
+                for a, b in OCR_FIX:
+                    t = t.replace(a, b)
+                return t.replace(" ,", ",").replace("( ", "(").replace(" )", ")")
+            for k in ("q", "q2"):
+                if k in q:
+                    q[k] = fix2(q[k])
+            if q.get("a"):
+                q["a"] = [fix2(a) for a in q["a"]]
+    known = {nkey(q) for q in allq if not q.get("_ocr") and q["mode"] == "txt"}
+    before = len(allq)
+    allq = [q for q in allq if not (q.get("_ocr") and q["mode"] == "txt" and nkey(q) in known)]
+    print("duplikaty OCR względem arkuszy tekstowych:", before - len(allq))
     # deduplikacja (zostaje najnowsze wystąpienie)
     seen, uniq, dups = {}, [], 0
     for q in sorted(allq, key=lambda q: sheets[q["s"]]["id"].split("-", 1)[1], reverse=True):

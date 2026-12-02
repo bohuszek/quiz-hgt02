@@ -1,6 +1,6 @@
 # Quiz HGT.02
 
-Aplikacja webowa (PWA) z pytaniami z części pisemnej egzaminu zawodowego: 638 pytań z arkuszy CKE
+Aplikacja webowa (PWA) z pytaniami z części pisemnej egzaminu zawodowego: 913 pytań z arkuszy CKE
 (T.06 i TG.07 z lat 2013–2024 oraz przykładowy arkusz HGT.02).
 
 ## Jak działa
@@ -32,12 +32,15 @@ Adres z dopiskiem `?runda` od razu rozpoczyna rundę (przydatne w automatyzacji 
 - `index.html`, `style.css`, `app.js`: aplikacja
 - `sw.js`, `manifest.webmanifest`, `icon-*.png`: instalacja i praca offline
 - `questions.json`, `img/`: baza pytań i ilustracje
-- `narzedzia/extract.py`: skrypt, który zbudował bazę z plików PDF (wymaga `pymupdf` i `pillow`)
+- `narzedzia/`: skrypty, które zbudowały bazę z plików PDF (wymagają `pymupdf` i `pillow`)
 
 ## Źródła i ograniczenia bazy
 
 - Pytania i klucze pochodzą z arkuszy CKE; kopie PDF pobrano z cke.gov.pl, oke.waw.pl i arkusze.pl.
 - Do przykładowego arkusza HGT.02 CKE nie opublikowało klucza. Odpowiedzi do 37 jego pytań opracowano samodzielnie
   (aplikacja to zaznacza); pominięto zadania 24 (film), 26 i 36 (odpowiedź niepewna).
-- 7 arkuszy T.06 z lat 2014–2017 ma tekst zapisany jako krzywe i nie zostało wczytanych.
-- 33 pytania, w których odpowiedziami są ilustracje lub tabele, są pokazane jako obraz całego zadania.
+- 7 arkuszy T.06 z lat 2014–2017 ma tekst zapisany jako krzywe; ich treść rozpoznano OCR-em wbudowanym w Windows
+  (`narzedzia/render_pages.py`, `narzedzia/ocr.ps1`), więc w tych 275 pytaniach mogą trafić się pojedyncze literówki.
+  Klucze odpowiedzi są oficjalne.
+- 72 pytania, w których odpowiedziami są ilustracje lub tabele (albo OCR był niepewny, np. przy temperaturach),
+  są pokazane jako obraz całego zadania.
