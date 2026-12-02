@@ -1,0 +1,15 @@
+{
+  "name": "Quiz HGT.02",
+  "short_name": "Quiz HGT.02",
+  "description": "Pytania egzaminacyjne HGT.02 z rosnącą blokadą po błędnej odpowiedzi",
+  "lang": "pl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f5f2",
+  "theme_color": "#0f766e",
+  "icons": [
+    { "src": "icon-180.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
